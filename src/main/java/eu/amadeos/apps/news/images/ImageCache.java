@@ -28,6 +28,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
+import java.util.concurrent.Semaphore;
 import java.util.function.Consumer;
 import java.util.stream.Stream;
 
@@ -35,12 +36,21 @@ import java.util.stream.Stream;
  * The articles' pictures: downloaded once into {@code ~/.cache/amadeos/news/images/}, kept there for 30 days, and
  * held in memory scaled to the sizes the window asks for. Loading happens in the background; the window gets a
  * call on the EDT when a picture is there.
+ *
+ * <p>The list asks for the pictures of all its articles at once (it measures every row), easily 150 of them.
+ * Fetched all at the same time they fill the line for many seconds and starve everything else that needs it
+ * steadily, such as an internet radio. So at most {@link #DOWNLOADS} pictures are downloaded and at most
+ * {@link #DECODES} decoded and scaled at a time; the rest wait their turn, in the order the window asked.
  */
 public final class ImageCache {
     private static final Logger LOG = LoggerFactory.getLogger(ImageCache.class);
     static final int MAX_BYTES = 8 * 1024 * 1024;
     static final Duration KEEP = Duration.ofDays(30);
     private static final int MEMORY = 300;
+    /** Pictures downloaded at the same time. */
+    static final int DOWNLOADS = 2;
+    /** Pictures decoded and scaled at the same time: a large JPEG takes tens of MB and a CPU core. */
+    static final int DECODES = 2;
 
     private final Http http;
     private final Path dir;
@@ -55,6 +65,8 @@ public final class ImageCache {
     };
     private final Set<String> loading = ConcurrentHashMap.newKeySet();
     private final Set<String> failed = ConcurrentHashMap.newKeySet();
+    private final Semaphore downloadSlots = new Semaphore(DOWNLOADS, true);
+    private final Semaphore decodeSlots = new Semaphore(DECODES, true);
 
     public ImageCache(Http http, Path dir, Executor background, Executor ui, Clock clock) {
         this.http = http;
@@ -78,16 +90,18 @@ public final class ImageCache {
         if (loading.add(key)) {
             background.execute(() -> {
                 try {
-                    BufferedImage original = original(url);
-                    if (original == null) {
+                    byte[] bytes = bytes(url);
+                    BufferedImage fitted = bytes == null ? null : decodeAndScale(url, bytes, maxWidth, maxHeight, crop);
+                    if (fitted == null) {
                         failed.add(url);
                         return;
                     }
-                    BufferedImage fitted = crop ? cover(original, maxWidth, maxHeight) : fit(original, maxWidth, maxHeight);
                     synchronized (scaled) {
                         scaled.put(key, fitted);
                     }
                     ui.execute(ready);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
                 } finally {
                     loading.remove(key);
                 }
@@ -102,30 +116,46 @@ public final class ImageCache {
         return Files.exists(f) ? Optional.of(f) : Optional.empty();
     }
 
-    private BufferedImage original(String url) {
+    /** The picture's file: from the disk cache, or downloaded while one of the few download slots is free. */
+    private byte[] bytes(String url) throws InterruptedException {
         Path file = fileOf(url);
         try {
-            byte[] bytes;
-            if (Files.exists(file)) {
-                bytes = Files.readAllBytes(file);
-            } else {
+            if (Files.exists(file)) return Files.readAllBytes(file);
+            downloadSlots.acquire();
+            try {
+                if (Files.exists(file)) return Files.readAllBytes(file); // another size of the same picture got it
                 Http.Response r = http.get(URI.create(url), Map.of("Accept", "image/*"));
                 if (r.status() != 200 || r.body().length == 0 || r.body().length > MAX_BYTES) return null;
-                bytes = r.body();
+                byte[] bytes = r.body();
                 Files.createDirectories(dir);
-                Path temp = dir.resolve(file.getFileName() + ".tmp");
+                Path temp = Files.createTempFile(dir, file.getFileName().toString(), ".tmp");
                 Files.write(temp, bytes);
                 Files.move(temp, file, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                return bytes;
+            } finally {
+                downloadSlots.release();
             }
-            BufferedImage image = ImageIO.read(new ByteArrayInputStream(bytes));
-            if (image == null) LOG.debug("Not a picture Java can read: {}", url);
-            return image;
         } catch (IOException | IllegalArgumentException e) {
             LOG.debug("Cannot load {}: {}", url, e.getMessage());
             return null;
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
+        }
+    }
+
+    private BufferedImage decodeAndScale(String url, byte[] bytes, int maxWidth, int maxHeight, boolean crop)
+            throws InterruptedException {
+        decodeSlots.acquire();
+        try {
+            BufferedImage image = ImageIO.read(new ByteArrayInputStream(bytes));
+            if (image == null) {
+                LOG.debug("Not a picture Java can read: {}", url);
+                return null;
+            }
+            return crop ? cover(image, maxWidth, maxHeight) : fit(image, maxWidth, maxHeight);
+        } catch (IOException | RuntimeException e) {
+            LOG.debug("Cannot read {}: {}", url, e.getMessage());
             return null;
+        } finally {
+            decodeSlots.release();
         }
     }
 
